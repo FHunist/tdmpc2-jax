@@ -95,6 +95,7 @@ class TDMPC2(struct.PyTreeNode):
           *,
           key: PRNGKeyArray):
     plan_key, encoder_key = jax.random.split(key, 2)
+    obs["carry"] = carry
     z = self.model.encode(obs, self.model.encoder.params, key=encoder_key)
 
     # figure out if we need to reset carry to different dimension - on switch to evaluation
@@ -258,17 +259,17 @@ class TDMPC2(struct.PyTreeNode):
                             dynamics_params: Dict,
                             value_params: Dict,
                             reward_params: Dict,
+                            decoder_params: Dict,
                             continue_params: Dict):
-      encoder_key, td_target_key, Q_key = jax.random.split(world_model_key, 3)
+      encoder_key, decoder_key, td_target_key, Q_key = jax.random.split(world_model_key, 4)
 
-      # Encoder forward passes
-      first_encoder_key, next_encoder_key = jax.random.split(encoder_key, 2)
+      # Only encode first observation with given hidden state from buffer
+      observations["carry"] = hidden_states
       first_z = self.model.encode(
           jax.tree.map(lambda x: x[0], observations), encoder_params,
-          key=first_encoder_key)
-      next_z = sg(self.model.encode(next_observations,
-                  encoder_params, key=next_encoder_key))
-      
+          key=encoder_key)
+
+      pos_err, rot_err, lin_vel_err, ang_vel_err = 0.0, 0.0, 0.0, 0.0
       # preparation RNN inputs
       current_carry = hidden_states[0]
       initial_carry = jnp.zeros_like(current_carry)
@@ -277,8 +278,8 @@ class TDMPC2(struct.PyTreeNode):
       # Latent rollout (compute latent dynamics + consistency loss)
       done = jnp.logical_or(terminated, truncated)
       finished = jnp.zeros((self.horizon+1, self.batch_size), dtype=bool)
-      consistency_loss = 0
-      zs = jnp.zeros((self.horizon+1, self.batch_size, next_z.shape[-1]))
+      reconstruction_loss = 0
+      zs = jnp.zeros((self.horizon+1, self.batch_size, first_z.shape[-1]))
       zs = zs.at[0].set(first_z)
 
 
@@ -288,13 +289,24 @@ class TDMPC2(struct.PyTreeNode):
             reset_mask = finished[t][:, None]
             current_carry = jnp.where(reset_mask, initial_carry, current_carry)
         
-        z, current_carry = self.model.next(zs[t], actions[t], dynamics_params, current_carry)
-        zs = zs.at[t+1].set(z)
+        # Dynamics prediction
+        z_pred, current_carry = self.model.next(zs[t], actions[t], dynamics_params, current_carry)
+        zs = zs.at[t+1].set(z_pred)
         carries_rollout = carries_rollout.at[t+1].set(current_carry)
         
-        consistency_loss += self.rho**t * \
-            jnp.mean((z - next_z[t])**2, where=~finished[t][:, None])
+        # Decode predicted latent state to reconstruct observation
+        state_pred = self.model.decode(
+            z_pred, current_carry, actions[t], decoder_params, key=decoder_key)
+        state_target = next_observations["state"][t]
+        reconstruction_loss += self.rho**t * \
+            jnp.mean((state_pred - state_target[..., :15])**2, where=~finished[t][:, None])
         finished = finished.at[t+1].set(jnp.logical_or(finished[t], done[t]))
+
+        # record losses for different components
+        pos_err += jnp.mean((state_pred[:, :3] - state_target[:, :3])**2)
+        rot_err += jnp.mean((state_pred[:, 3:9] - state_target[:, 3:9])**2)
+        lin_vel_err += jnp.mean((state_pred[:, 9:12] - state_target[:, 9:12])**2)
+        ang_vel_err += jnp.mean((state_pred[:, 12:15] - state_target[:, 12:15])**2)
 
       # Reward loss
       _, reward_logits = self.model.reward(zs[:-1], actions, carries_rollout[:-1], reward_params)
@@ -306,9 +318,10 @@ class TDMPC2(struct.PyTreeNode):
               self.model.num_bins).mean(axis=-1, where=~finished[:-1]))
 
       # Value loss
+      # NOTE: we are now using the predicted z - does that kill bootstrapping of our td-target?
       _, Q_logits = self.model.Q(zs[:-1], actions, carries_rollout[:-1], value_params, key=Q_key)
       td_targets = self.td_target(
-          next_z, carries_rollout[1:], rewards, terminated, key=td_target_key)
+          zs[1:], carries_rollout[1:], rewards, terminated, key=td_target_key)
       value_loss = jnp.sum(
           self.rho**np.arange(self.horizon) * soft_crossentropy(
               Q_logits, td_targets,
@@ -325,33 +338,41 @@ class TDMPC2(struct.PyTreeNode):
       else:
         continue_loss = 0.0
 
-      consistency_loss = consistency_loss / self.horizon
+      #consistency_loss = consistency_loss / self.horizon
+      reconstruction_loss = reconstruction_loss / self.horizon
       reward_loss = reward_loss / self.horizon
       value_loss = value_loss / self.horizon / self.model.num_value_nets
       total_loss = (
-          self.consistency_coef * consistency_loss +
+          #self.consistency_coef * consistency_loss +
+          self.consistency_coef * reconstruction_loss +
           self.reward_coef * reward_loss +
           self.value_coef * value_loss +
           self.continue_coef * continue_loss
       )
 
       return total_loss, {
-          'consistency_loss': consistency_loss,
+          #'consistency_loss': consistency_loss,
+          'reconstruction_loss': reconstruction_loss,
           'reward_loss': reward_loss,
           'value_loss': value_loss,
           'continue_loss': continue_loss,
           'total_loss': total_loss,
           'zs': zs,
           'carries': carries_rollout,
+          'pos_err': pos_err,
+          'rot_err': rot_err,
+          'lin_vel_err': lin_vel_err,
+          'ang_vel_err': ang_vel_err
       }
 
     # Update world model
-    (encoder_grads, dynamics_grads, value_grads, reward_grads, continue_grads), model_info = jax.grad(
-        world_model_loss_fn, argnums=(0, 1, 2, 3, 4), has_aux=True)(
+    (encoder_grads, dynamics_grads, value_grads, reward_grads, decoder_grads, continue_grads), model_info = jax.grad(
+        world_model_loss_fn, argnums=(0, 1, 2, 3, 4, 5), has_aux=True)(
             self.model.encoder.params,
             self.model.dynamics_model.params,
             self.model.value_model.params,
             self.model.reward_model.params,
+            self.model.decoder.params,
             self.model.continue_model.params if self.model.predict_continues else None)
     zs = model_info.pop('zs')
     carries = model_info.pop('carries')
@@ -361,6 +382,7 @@ class TDMPC2(struct.PyTreeNode):
         grads=dynamics_grads)
     new_reward_model = self.model.reward_model.apply_gradients(
         grads=reward_grads)
+    new_decoder = self.model.decoder.apply_gradients(grads=decoder_grads)
     new_value_model = self.model.value_model.apply_gradients(
         grads=value_grads)
     new_target_value_model = self.model.target_value_model.replace(
@@ -401,6 +423,7 @@ class TDMPC2(struct.PyTreeNode):
         encoder=new_encoder,
         dynamics_model=new_dynamics_model,
         reward_model=new_reward_model,
+        decoder=new_decoder,
         value_model=new_value_model,
         policy_model=new_policy,
         target_value_model=new_target_value_model,
